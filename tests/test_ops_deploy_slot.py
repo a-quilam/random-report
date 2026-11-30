@@ -172,6 +172,24 @@ class DeployScriptTests(unittest.TestCase):
         self.target.mkdir(parents=True)
         (self.target / ".venv").mkdir()
         (self.target / ".venv" / "sentinel").write_text("интерпретатор службы\n", encoding="utf-8")
+        # Operator assets outside Git: the sandbox carries its own closed-copy
+        # directory and its own asset list (checksums of fixture bytes), so the
+        # scenarios stay self-contained and do not depend on root-only paths.
+        self.operator_assets = self.base / "operator-assets"
+        self.operator_assets.mkdir()
+        static = self.target / "randreport" / "web" / "static"
+        static.mkdir(parents=True, exist_ok=True)
+        import hashlib
+        lines = []
+        for name in ("events-basement.jpg", "basement-photo.jpg"):
+            body = f"sandbox fixture: {name}\n".encode("utf-8")
+            (self.operator_assets / name).write_bytes(body)
+            shutil.copy(self.operator_assets / name, static / name)
+            lines.append(f"{hashlib.sha256(body).hexdigest()}  randreport/web/static/{name}")
+        (self.src / "deploy" / "operator-assets.sha256").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8")
+        self.git("-C", str(self.src), "add", "-A")
+        self.git("-C", str(self.src), "commit", "-qm", "fixture: operator asset list")
 
         self.bin = self.base / "bin"
         self.bin.mkdir()
@@ -501,7 +519,10 @@ class DeployScriptTests(unittest.TestCase):
         proc, report = self.run_script("deploy")
         self.assertEqual(proc.returncode, 2, report)
         self.assertIn("незакоммиченные правки", report)
-        self.assertFalse((self.target / "randreport").exists(), "приёмник тронут до проверок источника")
+        # приёмник не тронут: файлы дерева появляются только от rsync, а ассеты
+        # оператора из песочницы были там ещё до выкладки
+        self.assertFalse((self.target / "randreport" / "web" / "render.py").exists(),
+                         "приёмник тронут до проверок источника")
         self.assertFalse((self.base / "backups").exists(), "резерв снят до проверок источника")
 
         self.git("-C", str(self.src), "checkout", "-q", "--", ".")
@@ -509,7 +530,7 @@ class DeployScriptTests(unittest.TestCase):
         proc, report = self.run_script("deploy", RANREPORT_DEPLOY_REF="revision/other")
         self.assertEqual(proc.returncode, 2, report)
         self.assertIn("не main", report)
-        self.assertFalse((self.target / "randreport").exists())
+        self.assertFalse((self.target / "randreport" / "web" / "render.py").exists())
 
     # ------------------------------------------------------ сам скрипт в kit
     def test_deploy_script_ships_executable_with_the_required_gates(self) -> None:
@@ -530,6 +551,11 @@ class DeployScriptTests(unittest.TestCase):
             "opt-randreport-pre-deploy-",
         ):
             self.assertIn(needle, text, f"в скрипте выкладки нет «{needle}»")
-        # дефолтная дымовая проверка карточки: живой адрес и статика
-        self.assertIn('RANREPORT_DEPLOY_SMOKE_PATHS:-"/ /static/approved-home.css"', text)
+        # дефолтная дымовая проверка карточки: живой адрес и статика («-», а не
+        # «:-»: пустой список путей — осознанный тестовый режим, дым пропускается)
+        self.assertIn('RANREPORT_DEPLOY_SMOKE_PATHS-"/ /static/approved-home.css"', text)
         self.assertIn("https://rand.185.121.13.113.sslip.io", text)
+        # обязательные операторские ассеты: список эталонных сумм и шаг проверки
+        self.assertIn("deploy/operator-assets.sha256", text)
+        self.assertIn("check_assets", text)
+        self.assertIn("restore_assets", text)

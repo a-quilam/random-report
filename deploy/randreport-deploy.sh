@@ -14,7 +14,12 @@
 #     файлы: `git archive` уходит в rsync-приёмник, поэтому в /opt/randreport не
 #     попадают ни .git, ни кэши, ни посторонние файлы;
 #   * `rsync --delete` с БЕЗУСЛОВНЫМ исключением `.venv` (интерпретатор службы
-#     нельзя снести: он не в git, но он нужен службе);
+#     нельзя снести: он не в git, но он нужен службе) и путей операторских
+#     ассетов из deploy/operator-assets.sha256 (утверждённые публичные фото
+#     вне Git — выкладка их не стирает);
+#   * перед проверками недостающие операторские ассеты ставятся из закрытой
+#     копии (RANREPORT_DEPLOY_ASSETS), а их наличие и sha256 входят в проверки
+#     и в `verify`;
 #   * владелец root:randreport, каталоги 0750, файлы 0640, исполняемые (git-режим
 #     100755) 0750;
 #   * обязательный `systemctl restart` СРАЗУ после копирования, с проверкой
@@ -50,6 +55,8 @@
 #   RANREPORT_DEPLOY_SMOKE_PATHS="/ /static/approved-home.css"
 #   RANREPORT_DEPLOY_SMOKE_ATTEMPTS=15 / _DELAY=2
 #   RANREPORT_DEPLOY_REPORT=/path/report.txt  дополнительно писать отчёт в файл
+#   RANREPORT_DEPLOY_ASSETS=/etc/randreport/operator-assets  закрытый каталог
+#             с утверждёнными копиями операторских ассетов (имена — базовые)
 #   RANREPORT_DEPLOY_PRIV=…                   префикс привилегий ('' для root, 'sudo -n'; 'skip' — тесты)
 #
 # Коды возврата: 0 — успех; 2 — отказ до копирования (источник/аргументы);
@@ -68,13 +75,13 @@ LOCK=${RANREPORT_DEPLOY_LOCK:-/var/lock/randreport-deploy.lock}
 SLOT_WAIT=${RANREPORT_DEPLOY_SLOT_WAIT:-900}
 BACKUP_DIR=${RANREPORT_DEPLOY_BACKUP_DIR:-/var/backups/randreport}
 BACKUP_KEEP=${RANREPORT_DEPLOY_BACKUP_KEEP:-10}
-UNITS=${RANREPORT_DEPLOY_UNITS:-"randreport-public randreport-admin"}
-IDLE_UNITS=${RANREPORT_DEPLOY_IDLE_UNITS:-randreport-sync.service}
+UNITS=${RANREPORT_DEPLOY_UNITS-"randreport-public randreport-admin"}
+IDLE_UNITS=${RANREPORT_DEPLOY_IDLE_UNITS-randreport-sync.service}
 OWNER=${RANREPORT_DEPLOY_OWNER:-root:randreport}
 RELEASE_DIR=${RANREPORT_DEPLOY_RELEASE_DIR:-/var/www/randreport}
 STATE=${RANREPORT_DEPLOY_STATE:-/var/lib/randreport-deploy}
 SMOKE_BASE=${RANREPORT_DEPLOY_SMOKE_BASE:-https://rand.185.121.13.113.sslip.io}
-SMOKE_PATHS=${RANREPORT_DEPLOY_SMOKE_PATHS:-"/ /static/approved-home.css"}
+SMOKE_PATHS=${RANREPORT_DEPLOY_SMOKE_PATHS-"/ /static/approved-home.css"}
 SMOKE_ATTEMPTS=${RANREPORT_DEPLOY_SMOKE_ATTEMPTS:-15}
 SMOKE_DELAY=${RANREPORT_DEPLOY_SMOKE_DELAY:-2}
 SERVICE_ATTEMPTS=${RANREPORT_DEPLOY_SERVICE_ATTEMPTS:-10}
@@ -82,6 +89,13 @@ SERVICE_USER=${RANREPORT_DEPLOY_SERVICE_USER:-randreport}
 SYSTEMCTL_BIN=${RANREPORT_DEPLOY_SYSTEMCTL:-systemctl}
 CURL_BIN=${RANREPORT_DEPLOY_CURL:-curl}
 REPORT_FILE=${RANREPORT_DEPLOY_REPORT:-}
+ASSETS=${RANREPORT_DEPLOY_ASSETS:-/etc/randreport/operator-assets}
+ASSET_LIST=$SOURCE/deploy/operator-assets.sha256
+
+asset_paths() {  # пути операторских ассетов из списка «hash␣␣путь»
+  [ -f "$ASSET_LIST" ] || return 0
+  awk '$1 !~ /^#/ && NF == 2 { print $2 }' "$ASSET_LIST"
+}
 
 if [ -n "${RANREPORT_DEPLOY_PYTHON:-}" ]; then
   PYTHON=$RANREPORT_DEPLOY_PYTHON
@@ -315,11 +329,42 @@ prune_archives() {
 # ------------------------------------------------------------------- копирование --
 copy_tree() {
   local rsync_cmd=(rsync -a --delete --exclude=.venv --chmod=D750,F640)
+  local rel
+  while IFS= read -r rel; do
+    [ -n "$rel" ] && rsync_cmd+=(--exclude="/$rel")
+  done < <(asset_paths)
   [ -n "$OWNER" ] && rsync_cmd+=(--chown="$OWNER")
-  log "копирование: rsync --delete (исключён .venv) $STAGE/ -> $TARGET/"
+  log "копирование: rsync --delete (исключены .venv и операторские ассеты) $STAGE/ -> $TARGET/"
   # shellcheck disable=SC2086
   $PRIV_PREFIX "${rsync_cmd[@]}" "$STAGE/" "$TARGET/" || return 1
   apply_modes || return 1
+}
+
+restore_assets() {
+  # Ассеты вне Git: rsync их теперь не трогает, но на новом дереве их может не
+  # быть (первая выкладка, откат на архив без ассетов), а файл может расходиться
+  # с эталоном (повреждён). Эталон — закрытая копия из RANREPORT_DEPLOY_ASSETS;
+  # без неё расхождение остаётся и его ловит check_assets.
+  [ -f "$ASSET_LIST" ] || { log "ассеты: списка нет ($ASSET_LIST) — шаг пропущен"; return 0; }
+  local rel base src want expected actual restored=0
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    want=$TARGET/$rel
+    expected=$(awk -v r="$rel" '$2 == r && NF == 2 { print $1 }' "$ASSET_LIST")
+    actual=$(sha256sum "$want" 2>/dev/null | cut -d' ' -f1 || true)
+    [ "$actual" = "$expected" ] && [ -n "$expected" ] && continue
+    base=${rel##*/}
+    src=$ASSETS/$base
+    if [ -f "$src" ]; then
+      run_priv install -o "${OWNER%%:*}" -g "${OWNER##*:}" -m 0640 "$src" "$want" || return 1
+      log "ассеты: $rel восстановлен из $src (был отсутствующим или расходился с эталоном)"
+      restored=$((restored + 1))
+    else
+      log "ассеты: $rel расходится с эталоном, чистой копии $src нет — продолжает действовать check_assets"
+    fi
+  done < <(asset_paths)
+  [ "$restored" -gt 0 ] && log "ассеты: восстановлено $restored"
+  return 0
 }
 
 apply_modes() {
@@ -388,6 +433,23 @@ check_modes() {
   return 0
 }
 
+check_assets() {
+  # Обязательные операторские ассеты: наличие и контрольные суммы — часть
+  # проверки релиза наравне с манифестом.
+  [ -f "$ASSET_LIST" ] || { log "ассеты: списка нет ($ASSET_LIST) — проверка пропущена"; return 0; }
+  local out ok total
+  total=$(asset_paths | wc -l | tr -d ' ')
+  out=$( cd "$TARGET" && sha256sum -c "$ASSET_LIST" 2>&1 ) || true
+  ok=$(printf '%s\n' "$out" | grep -c ': OK$' || true)
+  if [ "$ok" = "$total" ] && [ "$total" -gt 0 ]; then
+    log "ассеты: $ok/$total OK (наличие и sha256 по deploy/operator-assets.sha256)"
+    return 0
+  fi
+  log "ассеты: НЕ СОВПАЛИ ИЛИ ОТСУТСТВУЮТ ($ok/$total OK)"
+  printf '%s\n' "$out" | grep -v ': OK$' | head -10 | while IFS= read -r line; do log "  $line"; done
+  return 1
+}
+
 check_web() {
   local out plain
   out=$( cd "$TARGET" && export RANREPORT_RELEASE_DIR="$RELEASE_DIR" && \
@@ -452,6 +514,7 @@ verify_all() {
   local rc=0
   check_manifest || rc=1
   check_modes || rc=1
+  check_assets || rc=1
   check_web || rc=1
   smoke || rc=1
   return "$rc"
@@ -460,6 +523,10 @@ verify_all() {
 # -------------------------------------------------------------------- службы --
 restart_units() {
   local unit state status result ok
+  if [ -z "$UNITS" ]; then
+    log "службы: список служб пуст — restart пропущен (тестовый контур)"
+    return 0
+  fi
   log "службы: systemctl restart $UNITS"
   if ! sctl restart $UNITS; then
     log "службы: restart завершился ошибкой"
@@ -523,6 +590,7 @@ latest_archive() {
 do_rollback_inner() {  # $1 = архив
   local archive=$1
   restore_archive "$archive" || return 1
+  restore_assets || { log "откат: ассеты не восстановлены"; return 1; }
   restart_units || { log "откат: службы не поднялись после восстановления"; return 1; }
   smoke || { log "откат: дым после восстановления не прошёл ($SMOKE_SUMMARY)"; return 1; }
   return 0
@@ -586,6 +654,9 @@ do_deploy() {
   backup_target || die 2 "не удалось снять резерв в $BACKUP_DIR"
   if ! copy_tree; then
     fail_after_copy "копирование в $TARGET не удалось"
+  fi
+  if ! restore_assets; then
+    fail_after_copy "операторские ассеты не восстановлены"
   fi
   if ! restart_units; then
     fail_after_copy "службы не поднялись после restart"
