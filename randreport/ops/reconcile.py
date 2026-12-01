@@ -174,6 +174,16 @@ def _published_metrics(release_dir: str | Path, period_label: str) -> Mapping[st
     return None if money is None else money.metrics
 
 
+def _published_as_of(release_dir: str | Path, period_label: str):
+    """The build clock of the published release for a period (a date, or None)."""
+
+    from ..web.release_index import ReleaseIndex
+
+    release = ReleaseIndex(release_dir).by_period(period_label)
+    money = release.money if release is not None else None
+    return None if money is None else money.as_of
+
+
 def _compare_published(computed: Mapping[str, Any], published: Mapping[str, Any]) -> tuple[Divergence, ...]:
     """Field-by-field comparison of recomputed totals against the published DTO."""
 
@@ -227,7 +237,16 @@ def reconcile(
     """
 
     resolved_policy = policy if policy is not None else load_policy(conn)
-    cutoff = as_of if as_of is not None else msk_day(datetime.now(timezone.utc))
+    # Сверка с опубликованным выпуском обязана пересчитывать числа под теми же
+    # часами, под которыми выпуск собран: иначе пограничный день периода даёт
+    # ложное расхождение предварительности (публикация собрана на 31 июля,
+    # а сверка идёт «сегодня» и считает период истёкшим).
+    published: Mapping[str, Any] | None = None
+    published_as_of = None
+    if release_dir is not None:
+        published = _published_metrics(release_dir, period.label)
+        published_as_of = _published_as_of(release_dir, period.label)
+    cutoff = as_of if as_of is not None else (published_as_of if published_as_of is not None else msk_day(datetime.now(timezone.utc)))
 
     movements = repo.load_movements(conn)
 
@@ -244,10 +263,8 @@ def reconcile(
     metrics = money_metrics(totals, allocation=allocation)
 
     divergences = [Divergence(c.code, c.severity, c.message, c.details) for c in checks]
-    if release_dir is not None:
-        published = _published_metrics(release_dir, period.label)
-        if published is not None:
-            divergences.extend(_compare_published(metrics, published))
+    if published is not None:
+        divergences.extend(_compare_published(metrics, published))
 
     provisionality = tuple(part for part in str(metrics.get("status_labels") or "").split(",") if part)
     report = ReconcileReport(

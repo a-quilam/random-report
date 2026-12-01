@@ -34,6 +34,20 @@ OUT="$DIR/randreport-$STAMP.sqlite.enc"
 
 "$PYTHON" -m randreport.ops.cli backup --db "$DB" --out "$OUT" --encrypt
 
+# Операторские ассеты (утверждённые фото вне Git) — в тот же ежедневный набор:
+# tar + sha256-манифест + шифрование тем же паролем, round trip проверяется.
+# Список эталонных сумм берётся из выложенного дерева deploy/operator-assets.sha256.
+ASSET_STAMP="$STAMP"
+ASSETS_OUT="$DIR/operator-assets-$ASSET_STAMP.tar.gz.enc"
+"$PYTHON" -m randreport.ops.cli backup-assets \
+    --dir "${RANREPORT_OPERATOR_ASSETS:-/etc/randreport/operator-assets}" \
+    --list "${RANREPORT_ASSET_LIST:-/opt/randreport/deploy/operator-assets.sha256}" \
+    --out "$ASSETS_OUT"
+# retention ассетов синхронизирован с дневным хранением БД
+ls -1t "$DIR"/operator-assets-*.tar.gz.enc 2>/dev/null | tail -n +"$((KEEP_DAILY + 1))" | while read -r old; do
+    rm -f "$old"
+done
+
 # Проверка восстановления на чистой копии (temp удаляется сразу).
 RESTORE_CHECK="$(mktemp "${TMPDIR:-/tmp}/randreport-restore-check.XXXXXX")"
 trap 'rm -f "$RESTORE_CHECK"' EXIT

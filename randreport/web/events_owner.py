@@ -420,6 +420,29 @@ def calendar_note(events: EventsDTO | None) -> str:
     return ""
 
 
+def hero_state(events: EventsDTO | None) -> tuple[str, str, str]:
+    """(figure, tag, hidden) of the poster hero, with honest absence.
+
+    A month that has not fully elapsed can only ever show what has *already*
+    completed by the last sync; its zero is «so far nothing completed», never a
+    confirmed final zero, so the poster prints honest absence instead of 0.
+    A fully elapsed month with zero events is a confirmed zero and prints 0.
+    """
+
+    if events is None:
+        return ("—", hero_tag(events), NO_DATA)
+    _year, month = _period_month(events)
+    total = _metric_int(events, "total_events")
+    hidden = hidden_total(events)
+    if total == 0 and events.period.complete is not True:
+        return ("—", f"СОБЫТИЙ В {MONTH_IN[month].upper()} ЕЩЁ НЕ СОБРАНЫ", NO_DATA)
+    return (
+        str(total) if total is not None else "—",
+        hero_tag(events),
+        NO_DATA if hidden is None else str(hidden),
+    )
+
+
 def foot_details(events: EventsDTO | None) -> str:
     total = _metric_int(events, "total_events")
     hidden = hidden_total(events)
@@ -456,16 +479,17 @@ def page(*, period_label: str, month_options: Sequence[str], events: EventsDTO |
     )
     log_items = _sorted_public(events) if events is not None else []
     more_hidden = "" if len(log_items) > LOG_PAGE else " hidden"
+    figure, tag_text, hidden_text = hero_state(events)
     return TEMPLATE.substitute(
         period=e(period_label),
         options="".join(month_option(label, period_label) for label in month_options),
         nav=nav,
         brand=brand,
         photo=photo,
-        hero_count=e(_int_or_dash(_metric_int(events, "total_events"))),
-        hero_tag=e(hero_tag(events)),
+        hero_count=e(figure),
+        hero_tag=e(tag_text),
         hero_prev=hero_prev_html(events, prev_total=prev_total, prev_month=prev_month),
-        hidden_count=e(NO_DATA if hidden_total(events) is None else hidden_total(events)),
+        hidden_count=e(hidden_text),
         asof_note=e(asof_note(events)),
         filters=filters_html(events),
         day_grid=day_grid_html(events, selected_day=selected, as_of=events.as_of if events else date.today()),

@@ -17,6 +17,8 @@ desk edit is never overwritten by a nightly run.
     python -m randreport.ops.cli restore --backup BACKUP.sqlite --db PATH [--force]
     python -m randreport.ops.cli verify-backup --backup BACKUP.sqlite
     python -m randreport.ops.cli prune-backups --out BACKUP_DIR [--keep-daily 14 --keep-monthly 1]
+    python -m randreport.ops.cli backup-assets --dir DIR --list LIST --out OUT.tar.gz.enc
+    python -m randreport.ops.cli restore-assets --backup OUT.tar.gz.enc --into DIR [--force]
     python -m randreport.ops.cli rollback --publish-dir DIR (--to REL_ID | --previous)
     python -m randreport.ops.cli reconcile --period YYYY-MM[,YYYY...] [--publish-dir DIR]
 
@@ -296,6 +298,35 @@ def _maintenance(args: argparse.Namespace) -> int:
         return 2
 
 
+def _backup_assets(args: argparse.Namespace) -> int:
+    """backup-assets / restore-assets: the approved photos are restorable too."""
+
+    from . import backup as backup_module
+    from .backup import (
+        BackupError,
+        backup_assets_directory,
+        parse_expected_assets,
+        restore_assets_archive,
+    )
+
+    passphrase = _env(backup_module.PASSPHRASE_ENV)
+    if not passphrase:
+        print(f"{backup_module.PASSPHRASE_ENV} is required for asset backups", file=sys.stderr)
+        return 2
+    try:
+        if args.action == "backup-assets":
+            expected = parse_expected_assets(args.list) if args.list else None
+            report = backup_assets_directory(args.dir, args.out, passphrase=passphrase, expected=expected)
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+            return 0
+        report = restore_assets_archive(args.backup, args.into, passphrase=passphrase, force=args.force)
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+        return 0
+    except BackupError as exc:
+        print(f"asset maintenance failed: {exc}", file=sys.stderr)
+        return 2
+
+
 def _rollback(args: argparse.Namespace) -> int:
     """Point the public release directory back at an existing, verified revision."""
 
@@ -397,6 +428,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "backup",
             "restore",
             "verify-backup",
+            "backup-assets",
+            "restore-assets",
             "import-news",
             "webhook",
             "getupdates",
@@ -428,6 +461,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", default=None, help="целевой файл резервной копии (action=backup/restore)")
     parser.add_argument("--backup", default=None, help="файл резервной копии для восстановления (action=restore/verify-backup)")
     parser.add_argument("--force", action="store_true", help="разрешить восстановление поверх существующей БД")
+    parser.add_argument("--dir", default=_env("RANREPORT_OPERATOR_ASSETS", "/etc/randreport/operator-assets"),
+                        help="каталог операторских ассетов (action=backup-assets)")
+    parser.add_argument("--list", default=_env("RANREPORT_ASSET_LIST", "/opt/randreport/deploy/operator-assets.sha256"),
+                        help="эталонный список контрольных сумм ассетов (action=backup-assets)")
+    parser.add_argument("--into", default=None, help="каталог восстановления ассетов (action=restore-assets)")
     parser.add_argument("--file", default=None, help="публичный JSON-экспорт для импорта (action=import-news)")
     parser.add_argument("--channel", default=None, help="канал импорта (action=import-news; иначе TELEGRAM_PUBLIC_CHANNEL)")
     parser.add_argument("--source", default=None, help="метка источника импорта (action=import-news)")
@@ -462,6 +500,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _reconcile(args)
     if args.action in ("backup", "restore", "verify-backup", "prune-backups"):
         return _maintenance(args)
+    if args.action in ("backup-assets", "restore-assets"):
+        return _backup_assets(args)
 
     if args.action == "status":
         return _run_status(args)

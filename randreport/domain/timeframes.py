@@ -76,12 +76,20 @@ class Period:
         return tuple(specs)
 
     def is_complete(self, as_of: date) -> bool:
-        """True when the whole period is already in the past (fully elapsed)."""
+        """True when the whole period has fully elapsed (calendar fact).
+
+        The period is elapsed only when the current day is *strictly after* its
+        last day: on the last day itself the month is still running and data
+        (events after this morning's cutoff, operations later in the day) may
+        still arrive, so nothing may be declared final yet. ``completeness`` of
+        a release is an independent notion — how much of the sources the run
+        actually collected — and the two must not be conflated.
+        """
 
         if self.kind == ALL_TIME:
             return True
         assert self.end is not None
-        return self.end <= as_of
+        return self.end < as_of
 
     def bucket(self) -> str:
         if self.kind == ALL_TIME:

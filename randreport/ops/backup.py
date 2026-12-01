@@ -25,15 +25,17 @@ the newest copy (docs/REQUIREMENTS.md section 9).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from ..store import MIGRATIONS, REQUIRED_TABLES, connect, missing_tables, schema_version
 
@@ -254,6 +256,156 @@ def decrypt_file(source: str | Path, target: str | Path, *, passphrase: str) -> 
 
 def _is_encrypted(path: Path) -> bool:
     return path.suffix.lower() in ENCRYPTED_SUFFIXES
+
+
+def parse_expected_assets(path: str | Path) -> dict[str, str]:
+    """Read a ``sha256sum`` list (deploy/operator-assets.sha256) → {path: hash}."""
+
+    expected: dict[str, str] = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            raise BackupError(f"cannot parse the asset checksum list: {line!r}")
+        expected[parts[1]] = parts[0]
+    return expected
+
+
+def backup_assets_directory(
+    asset_dir: str | Path,
+    out: str | Path,
+    *,
+    passphrase: str,
+    expected: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Tar the operator asset directory, encrypt it, and verify the round trip.
+
+    Every file's sha256 goes into an embedded manifest; when ``expected`` (from
+    ``deploy/operator-assets.sha256``) is given, the directory must match it
+    exactly — the release gate's checksums must stay restorable at any moment.
+    """
+
+    directory = Path(asset_dir)
+    target = Path(out)
+    if not directory.is_dir():
+        raise BackupError(f"operator asset directory is missing: {directory}")
+    files = sorted(p for p in directory.rglob("*") if p.is_file())
+    if not files:
+        raise BackupError(f"no operator assets found in {directory}")
+    manifest = {p.relative_to(directory).as_posix(): _file_sha256(p) for p in files}
+    if expected is not None:
+        # the closed copy stores basenames while the release list uses tree
+        # paths (randreport/web/static/…); compare by basename
+        problems: list[str] = []
+        listed_bases = {Path(rel).name for rel in expected}
+        for exp_rel, exp_hash in expected.items():
+            found = next((r for r in manifest if Path(r).name == Path(exp_rel).name), None)
+            if found is None:
+                problems.append(f"missing:{exp_rel}")
+            elif manifest[found] != exp_hash:
+                problems.append(f"mismatched:{found}")
+        problems.extend(
+            f"unlisted:{r}" for r in manifest if Path(r).name not in listed_bases
+        )
+        if problems:
+            raise BackupError(f"operator assets do not match the release checksums: {sorted(problems)}")
+    if not passphrase:
+        raise BackupError("an empty passphrase is not allowed")
+
+
+    handle, raw = tempfile.mkstemp(suffix=".tar.gz")
+    os.close(handle)
+    raw = Path(raw)
+    try:
+        with tarfile.open(raw, "w:gz") as bundle:
+            for rel in sorted(manifest):
+                bundle.add(directory / rel, arcname=rel)
+            manifest_handle, manifest_raw = tempfile.mkstemp(suffix=".json")
+            os.close(manifest_handle)
+            manifest_raw = Path(manifest_raw)
+            manifest_raw.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            bundle.add(manifest_raw, arcname="manifest.json")
+            manifest_raw.unlink(missing_ok=True)
+        encrypt_file(raw, target, passphrase=passphrase)
+    finally:
+        raw.unlink(missing_ok=True)
+    # «наличие бэкапа не доказывает восстановление»: сразу проверяем round trip
+    with tempfile.TemporaryDirectory() as check:
+        restored = restore_assets_archive(target, check, passphrase=passphrase)
+        if restored["files"] != manifest:
+            raise BackupError("asset backup round trip produced a different file set")
+    return {"files": manifest, "encrypted": True, "out": str(target)}
+
+
+def restore_assets_archive(
+    archive: str | Path,
+    into: str | Path,
+    *,
+    passphrase: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Decrypt an asset archive into ``into`` and verify every file's sha256.
+
+    An existing file with different bytes is never overwritten silently: pass
+    ``force`` only from an isolated restore contour.
+    """
+
+    source = Path(archive)
+    target_dir = Path(into)
+    if not source.is_file():
+        raise BackupError(f"asset backup is missing: {source}")
+    if not passphrase:
+        raise BackupError("a passphrase is required to restore an asset backup")
+
+    handle, raw = tempfile.mkstemp(suffix=".tar.gz")
+    os.close(handle)
+    raw = Path(raw)
+    try:
+        decrypt_file(source, raw, passphrase=passphrase)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(raw, "r:gz") as bundle:
+            members = bundle.getmembers()
+            manifest_member = next((m for m in members if m.name == "manifest.json"), None)
+            if manifest_member is None:
+                raise BackupError("asset backup has no embedded manifest.json")
+            extracted = bundle.extractfile(manifest_member)
+            assert extracted is not None
+            manifest = json.loads(extracted.read().decode("utf-8"))
+            for member in members:
+                if not member.isfile() or member.name == "manifest.json":
+                    continue
+                destination = target_dir / member.name
+                if destination.exists() and not force:
+                    if _file_sha256(destination) != manifest.get(member.name):
+                        raise BackupError(
+                            f"refusing to overwrite a different existing asset: {member.name} (use force in an isolated contour)"
+                        )
+            for member in members:
+                if not member.isfile():
+                    continue
+                destination = target_dir / member.name
+                extracted = bundle.extractfile(member)
+                assert extracted is not None
+                destination.write_bytes(extracted.read())
+        report = {"into": str(target_dir), "files": {}}
+        for rel, digest in sorted(manifest.items()):
+            actual = _file_sha256(target_dir / rel)
+            if actual != digest:
+                raise BackupError(f"restored asset does not match the manifest: {rel}")
+            report["files"][rel] = actual
+        return report
+    finally:
+        raw.unlink(missing_ok=True)
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 # --------------------------------------------------------------------------- #
