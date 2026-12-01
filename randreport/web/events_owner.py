@@ -423,10 +423,15 @@ def calendar_note(events: EventsDTO | None) -> str:
 def hero_state(events: EventsDTO | None) -> tuple[str, str, str]:
     """(figure, tag, hidden) of the poster hero, with honest absence.
 
-    A month that has not fully elapsed can only ever show what has *already*
-    completed by the last sync; its zero is «so far nothing completed», never a
-    confirmed final zero, so the poster prints honest absence instead of 0.
-    A fully elapsed month with zero events is a confirmed zero and prints 0.
+    Three independent states, never conflated:
+      * a published release carries the count known at the last sync,
+        including 0 for a running month — the sync ran, so a zero is a known
+        zero and the figure prints it; the foot carries the as-of framing;
+      * no release for the period at all, or a degenerate one without a
+        count, is genuinely absent data → «—» and «ЕЩЁ НЕ СОБРАНЫ»;
+      * a fully elapsed month prints the same way — the poster never claims
+        finality: calendar elapse and collection completeness are independent
+        facts, exposed via the API, not asserted by the composition.
     """
 
     if events is None:
@@ -434,10 +439,10 @@ def hero_state(events: EventsDTO | None) -> tuple[str, str, str]:
     _year, month = _period_month(events)
     total = _metric_int(events, "total_events")
     hidden = hidden_total(events)
-    if total == 0 and events.period.complete is not True:
+    if total is None:
         return ("—", f"СОБЫТИЙ В {MONTH_IN[month].upper()} ЕЩЁ НЕ СОБРАНЫ", NO_DATA)
     return (
-        str(total) if total is not None else "—",
+        str(total),
         hero_tag(events),
         NO_DATA if hidden is None else str(hidden),
     )

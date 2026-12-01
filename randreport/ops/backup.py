@@ -289,6 +289,8 @@ def backup_assets_directory(
 
     directory = Path(asset_dir)
     target = Path(out)
+    if target.exists():
+        raise BackupError(f"refusing to overwrite an existing asset backup: {target}")
     if not directory.is_dir():
         raise BackupError(f"operator asset directory is missing: {directory}")
     files = sorted(p for p in directory.rglob("*") if p.is_file())

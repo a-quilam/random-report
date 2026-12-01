@@ -119,17 +119,30 @@ class PosterHonestZero(unittest.TestCase):
             calendar_days={}, meeting_days={}, calendar_granularity="day", metrics=metrics,
         )
 
-    def test_running_month_with_zero_completed_events_is_absence(self) -> None:
+    def test_running_month_with_a_known_zero_prints_the_known_zero(self) -> None:
+        # публикация существует, сбор в 03:04 прошёл: ноль известен на момент
+        # синхронизации — это не «данные не собраны»
         figure, tag, hidden = events_owner.hero_state(self.dto(total=0, public=0, complete=False))
-        self.assertEqual("—", figure)
-        self.assertEqual("СОБЫТИЙ В ДЕКАБРЕ ЕЩЁ НЕ СОБРАНЫ", tag)
-        self.assertEqual("нет данных", hidden)
+        self.assertEqual("0", figure)
+        self.assertEqual("СОБЫТИЙ В ДЕКАБРЕ", tag)
+        self.assertEqual("0", hidden)
 
     def test_elapsed_month_with_zero_events_is_a_confirmed_zero(self) -> None:
         figure, tag, hidden = events_owner.hero_state(self.dto(total=0, public=0, complete=True))
         self.assertEqual("0", figure)
         self.assertEqual("СОБЫТИЙ В ДЕКАБРЕ", tag)
         self.assertEqual("0", hidden)
+
+    def test_no_release_at_all_is_absence_not_a_zero(self) -> None:
+        figure, _tag, hidden = events_owner.hero_state(None)
+        self.assertEqual("—", figure)
+        self.assertEqual("нет данных", hidden)
+
+    def test_release_without_a_count_is_absence_not_a_zero(self) -> None:
+        figure, tag, hidden = events_owner.hero_state(self.dto(total=None, public=None, complete=False))
+        self.assertEqual("—", figure)
+        self.assertEqual("СОБЫТИЙ В ДЕКАБРЕ ЕЩЁ НЕ СОБРАНЫ", tag)
+        self.assertEqual("нет данных", hidden)
 
     def test_running_month_with_real_data_prints_the_count(self) -> None:
         figure, _tag, hidden = events_owner.hero_state(self.dto(total=7, public=5, complete=False))

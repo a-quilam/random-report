@@ -32,17 +32,35 @@ mkdir -p "$DIR"
 STAMP="$(date -u +%Y-%m-%d)"
 OUT="$DIR/randreport-$STAMP.sqlite.enc"
 
-"$PYTHON" -m randreport.ops.cli backup --db "$DB" --out "$OUT" --encrypt
+if [ -f "$OUT" ]; then
+    # Повторный запуск в тот же день: существующая копия БД не пересоздаётся и
+    # не уничтожается — она проверяется восстановлением ниже. Ассетная часть
+    # ниже всё равно выполняется: при частичном предыдущем прогоне её архива
+    # может не быть.
+    echo "сегодняшняя копия БД уже существует — проверяется, не пересоздаётся"
+else
+    "$PYTHON" -m randreport.ops.cli backup --db "$DB" --out "$OUT" --encrypt
+fi
 
 # Операторские ассеты (утверждённые фото вне Git) — в тот же ежедневный набор:
 # tar + sha256-манифест + шифрование тем же паролем, round trip проверяется.
 # Список эталонных сумм берётся из выложенного дерева deploy/operator-assets.sha256.
 ASSET_STAMP="$STAMP"
 ASSETS_OUT="$DIR/operator-assets-$ASSET_STAMP.tar.gz.enc"
-"$PYTHON" -m randreport.ops.cli backup-assets \
-    --dir "${RANREPORT_OPERATOR_ASSETS:-/etc/randreport/operator-assets}" \
-    --list "${RANREPORT_ASSET_LIST:-/opt/randreport/deploy/operator-assets.sha256}" \
-    --out "$ASSETS_OUT"
+if [ -f "$ASSETS_OUT" ]; then
+    # Уже созданный за сегодня ассетный архив проверяется расшифровкой и
+    # сверкой манифеста, но не пересоздаётся.
+    echo "сегодняшний ассетный архив уже существует — проверяется, не пересоздаётся"
+    ASSET_CHECK="$(mktemp -d "${TMPDIR:-/tmp}/randreport-assets-check.XXXXXX")"
+    rm -rf "$ASSET_CHECK" 2>/dev/null || true
+    "$PYTHON" -m randreport.ops.cli restore-assets --backup "$ASSETS_OUT" --into "$ASSET_CHECK"
+    rm -rf "$ASSET_CHECK"
+else
+    "$PYTHON" -m randreport.ops.cli backup-assets \
+        --dir "${RANREPORT_OPERATOR_ASSETS:-/etc/randreport/operator-assets}" \
+        --list "${RANREPORT_ASSET_LIST:-/opt/randreport/deploy/operator-assets.sha256}" \
+        --out "$ASSETS_OUT"
+fi
 # retention ассетов синхронизирован с дневным хранением БД
 ls -1t "$DIR"/operator-assets-*.tar.gz.enc 2>/dev/null | tail -n +"$((KEEP_DAILY + 1))" | while read -r old; do
     rm -f "$old"
